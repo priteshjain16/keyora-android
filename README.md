@@ -6,12 +6,6 @@
 <p align="center"><b>DarkWorld – Your Keys. Our Secret.</b></p>
 <p align="center">An offline password and credential manager for Android. No account, no cloud, no internet permission.</p>
 
-<p align="center">
-  <a href="https://github.com/priteshjain16/keyora-android/releases/latest/download/Keyora.apk"><b>⬇ Download APK</b></a>
-  &nbsp;·&nbsp;
-  <a href="https://github.com/priteshjain16/keyora-android/releases">All releases</a>
-</p>
-
 ---
 
 ## Features
