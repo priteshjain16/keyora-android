@@ -6,6 +6,12 @@
 <p align="center"><b>DarkWorld – Your Keys. Our Secret.</b></p>
 <p align="center">An offline password and credential manager for Android. No account, no cloud, no internet permission.</p>
 
+<p align="center">
+  <a href="https://github.com/priteshjain16/keyora-android/releases/latest">
+    Download Latest APK
+  </a>
+</p>
+
 ---
 
 ## Features
@@ -34,6 +40,7 @@
 - Recycle bin that keeps deleted items and folders for 30 days
 
 ### Attachments
+
 | Type | Limit | In-app tools |
 |---|---|---|
 | Image | 5 MB | View and zoom |
@@ -75,7 +82,7 @@ Attachments can also be saved to the Downloads folder (Android 10+).
 ---
 
 ## Installation
-1. Download the APK using the link above.
+1. Download the APK using the button above.
 2. Open it and allow installation from your browser or file manager if Android asks.
 3. Create a PIN.
 
@@ -86,7 +93,7 @@ Attachments can also be saved to the Downloads folder (Android 10+).
 ## Build from source
 **Android Studio:** open the project, let it sync and press Run.
 
-**GitHub Actions:** push to the repository, open the workflow run and download the `apk-fast` artifact.
+**GitHub Actions:** push to the repository to automatically build and attach the latest APK to [Releases](https://github.com) (or download workflow artifacts from the Actions tab).
 
 Tooling: Kotlin, Jetpack Compose, JDK 17, Gradle 8.9.
 
@@ -96,6 +103,7 @@ gradle connectedQaAndroidTest
 ```
 
 ## Project structure
+
 | File | Purpose |
 |---|---|
 | `Vault.kt` | Encryption, storage and backup |
