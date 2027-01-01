@@ -131,7 +131,7 @@ class MainActivity : ComponentActivity() {
                 lastTouch = SystemClock.elapsedRealtime()
                 while (data != null) {
                     delay(1000)
-                    if (SystemClock.elapsedRealtime() - lastTouch > minutes * 60_000L) lock()
+                    if (resumed && SystemClock.elapsedRealtime() - lastTouch > minutes * 60_000L) lock()
                 }
             }
             MaterialTheme(if (light) lightScheme else scheme) {
@@ -154,7 +154,13 @@ class MainActivity : ComponentActivity() {
         } }
     }
     override fun onResume() { super.onResume(); resumed = true }
-    override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) { lock(); splash = true } }
+    override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) leftAt = SystemClock.elapsedRealtime() }
+    override fun onStart() {
+        super.onStart()
+        if (leftAt != 0L && SystemClock.elapsedRealtime() - leftAt >= grace * 1000L) { lock(); splash = true }
+        leftAt = 0L
+        lastTouch = SystemClock.elapsedRealtime()
+    }
 
     private var outgoing: File? = null
     private var incoming by mutableStateOf<File?>(null)
@@ -170,6 +176,9 @@ class MainActivity : ComponentActivity() {
     private var sel by mutableStateOf(setOf<String>())
     private var opened by mutableStateOf(setOf<String>())
     private var inDisplay by mutableStateOf(false)
+    private var grid by mutableStateOf(true)
+    private var grace by mutableStateOf(30) // seconds in background before locking
+    private var leftAt = 0L
     private var lastTouch = 0L
     private val ui by lazy { getSharedPreferences("ui", 0) }
     override fun onUserInteraction() { super.onUserInteraction(); lastTouch = SystemClock.elapsedRealtime() }
@@ -380,6 +389,9 @@ class MainActivity : ComponentActivity() {
                                 Text("Auto-lock after $minutes min of inactivity")
                                 Slider(minutes.toFloat(), { minutes = it.roundToInt(); ui.edit().putInt("min", minutes).apply() },
                                     valueRange = 1f..10f, steps = 8)
+                                Text("Lock after leaving the app: ${grace / 60}:${"%02d".format(grace % 60)} min")
+                                Slider(grace.toFloat(), { grace = (it / 30).roundToInt() * 30; ui.edit().putInt("grace", grace).apply() },
+                                    valueRange = 30f..300f, steps = 8)
                                 Text("Clear clipboard after $clipSeconds seconds")
                                 Slider(clipSeconds.toFloat(), { clipSeconds = it.roundToInt(); ui.edit().putInt("clip", clipSeconds).apply() },
                                     valueRange = 30f..120f, steps = 5)
@@ -632,19 +644,54 @@ class MainActivity : ComponentActivity() {
             picked = null
         }
         if (edit || item.files.isNotEmpty()) Text("Attachments", style = MaterialTheme.typography.titleMedium)
+        var rename by remember { mutableStateOf<Att?>(null) }
+        fun update(list: List<Att>) {
+            change(list)
+            val d = data
+            if (!edit && d != null) {
+                val next = d.copy(items = d.items.map { if (it.id == item.id) it.copy(files = list) else it })
+                vault.save(next)
+                data = next
+            }
+        }
         item.files.forEach { f ->
-            val format = f.name.substringAfterLast('.', f.type.substringAfter('/')).uppercase()
-            val size = remember(f.id) { vault.fileSize(f.id) }
-            Card({ viewing = f }, Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Avatar(if (f.type.startsWith("image/")) Icons.Rounded.Image else if (f.type.startsWith("audio/")) Icons.Rounded.MusicNote else if (f.type.startsWith("text/")) Icons.Rounded.Description else Icons.Rounded.PictureAsPdf)
-                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                        Text(f.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("$format · ${readable(size)}", style = MaterialTheme.typography.bodySmall)
+            key(f.id) {
+                val format = f.name.substringAfterLast('.', f.type.substringAfter('/')).uppercase()
+                val size = remember { vault.fileSize(f.id) }
+                val isImage = f.type.startsWith("image/")
+                val isAudio = f.type.startsWith("audio/")
+                fun open() { pauseAudio(); viewing = f }
+                Card(Modifier.fillMaxWidth()) {
+                    if (isImage) Box(Modifier.clickable { open() }) { Thumbnail(f.id) { vault.readFile(f.id) } }
+                    Row(Modifier.clickable { open() }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Avatar(if (isImage) Icons.Rounded.Image else if (isAudio) Icons.Rounded.MusicNote
+                            else if (f.type.startsWith("text/")) Icons.Rounded.Description else Icons.Rounded.PictureAsPdf)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(f.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text("$format · ${readable(size)}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        val menu = mutableListOf<Pair<String, () -> Unit>>(
+                            "Open full view" to { open() }, "Rename" to { rename = f }, "Download" to { save = f })
+                        if (edit && f.type.startsWith("text/")) menu.add("Edit text" to { draft = f })
+                        if (edit) menu.add("Remove" to { change(item.files - f) })
+                        Dots(menu)
                     }
-                    IconButton({ save = f }) { Icon(Icons.Rounded.Download, "Download") }
-                    if (edit && f.type.startsWith("text/")) IconButton({ draft = f }) { Icon(Icons.Rounded.Edit, "Edit text") }
-                    if (edit) IconButton({ change(item.files - f) }) { Icon(Icons.Rounded.Close, "Remove file") }
+                    if (isAudio) Box(Modifier.padding(12.dp)) {
+                        InlineAudio(f.id, { vault.readFile(f.id) }) { lastTouch = SystemClock.elapsedRealtime() }
+                    }
+                }
+            }
+        }
+        rename?.let { f ->
+            Ask("Rename file", false, { rename = null }, f.name) { typed ->
+                val n = typed.trim()
+                if (n.isEmpty() || "/" in n) false
+                else {
+                    val ext = f.name.substringAfterLast('.', "")
+                    val full = if ("." in n || ext.isEmpty()) n else "$n.$ext"
+                    update(item.files.map { if (it.id == f.id) it.copy(name = full) else it })
+                    rename = null
+                    true
                 }
             }
         }
@@ -795,6 +842,8 @@ class MainActivity : ComponentActivity() {
         folderView = ui.getBoolean("folders", true)
         minutes = ui.getInt("min", 1)
         clipSeconds = ui.getInt("clip", 30)
+        grid = ui.getBoolean("grid", true)
+        grace = ui.getInt("grace", 30)
         inDisplay = ui.getBoolean("indisplay", !packageManager.hasSystemFeature("android.hardware.biometrics.face"))
     }
 
@@ -834,8 +883,8 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Ask(title: String, secret: Boolean, close: () -> Unit, ok: (String) -> Boolean) {
-        var value by remember { mutableStateOf("") }
+    private fun Ask(title: String, secret: Boolean, close: () -> Unit, initial: String = "", ok: (String) -> Boolean) {
+        var value by remember { mutableStateOf(initial) }
         var bad by remember { mutableStateOf(false) }
         AlertDialog(close, { TextButton({ bad = !ok(value) }) { Text("OK") } },
             dismissButton = { TextButton(close) { Text("Cancel") } }, title = { Text(title) }, text = {
@@ -860,6 +909,24 @@ class MainActivity : ComponentActivity() {
                 }
                 if (pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.size(16.dp))
                 if (sel.isEmpty()) Dots(menu)
+            }
+        }
+    }
+
+    @Composable
+    private fun Tile(key: String, image: ImageVector, title: String, sub: String, pinned: Boolean,
+                     menu: List<Pair<String, () -> Unit>>, tap: () -> Unit) {
+        fun toggle() { sel = if (key in sel) sel - key else sel + key }
+        Card(Modifier.fillMaxWidth().combinedClickable(onLongClick = { toggle() }) { if (sel.isEmpty()) tap() else toggle() }) {
+            Box(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().padding(top = 28.dp, bottom = 16.dp, start = 8.dp, end = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(if (key in sel) Icons.Rounded.Check else image, null, Modifier.size(76.dp), MaterialTheme.colorScheme.primary)
+                    Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                    Text(sub, style = MaterialTheme.typography.bodySmall)
+                }
+                if (pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.align(Alignment.TopStart).padding(10.dp).size(18.dp))
+                if (sel.isEmpty()) Box(Modifier.align(Alignment.TopEnd)) { Dots(menu) }
             }
         }
     }
@@ -921,14 +988,27 @@ class MainActivity : ComponentActivity() {
             if (cwd != "") IconButton({ cwd = cwd.substringBeforeLast('/', "") }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Text(if (favs) "Favourites" else cwd.ifEmpty { "All folders" }, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             IconButton({ cwd = "*" }) { Icon(Icons.Rounded.Star, "Favourites") }
-            if (!favs) Dots(if (cwd == "") listOf("New folder" to { newIn = "" }) else folderMenu(cwd))
+            val views = listOf<Pair<String, () -> Unit>>(
+                "Grid view" to { grid = true; folderView = true; ui.edit().putBoolean("grid", true).putBoolean("folders", true).apply() },
+                "List view" to { grid = false; folderView = true; ui.edit().putBoolean("grid", false).putBoolean("folders", true).apply() })
+            val first = listOf<Pair<String, () -> Unit>>("New folder" to { newIn = "" })
+            if (!favs) Dots((if (cwd == "") first else folderMenu(cwd)) + views)
         }
         if (!folderView) Chips(listOf("All") + d.folders, cwd.ifEmpty { "All" }) { if (it == "All") cwd = "" else enter(it) }
         if (folders.isEmpty() && shown.isEmpty()) Text("Nothing here yet.")
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 88.dp)) {
-            items(folders) { p ->
-                Entry("F:$p", if (p in d.locks) Icons.Rounded.Lock else Icons.Rounded.Folder, p.substringAfterLast('/'),
-                    if (locked(d, p)) "Protected" else "${d.items.count { under(it.folder, p) }} items", p in d.pins, folderMenu(p)) { enter(p) }
+            items(folders.chunked(if (grid) 2 else 1)) { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { p ->
+                        val image = if (p in d.locks) Icons.Rounded.Lock else Icons.Rounded.Folder
+                        val sub = if (locked(d, p)) "Protected" else "${d.items.count { under(it.folder, p) }} items"
+                        Box(Modifier.weight(1f)) {
+                            if (grid) Tile("F:$p", image, p.substringAfterLast('/'), sub, p in d.pins, folderMenu(p)) { enter(p) }
+                            else Entry("F:$p", image, p.substringAfterLast('/'), sub, p in d.pins, folderMenu(p)) { enter(p) }
+                        }
+                    }
+                    if (grid && row.size == 1) Spacer(Modifier.weight(1f))
+                }
             }
             items(shown, key = { it.id }) { i ->
                 Entry(i.id, icon(i.type), i.title, "${i.type} · ${i.folder}", i.id in d.pins, listOf(

@@ -6,7 +6,7 @@ plugins {
 android {
     namespace = "com.vault.app"
     compileSdk = 35
-    defaultConfig { applicationId = "com.vault.app"; minSdk = 28; targetSdk = 35; versionCode = 8; versionName = "8.0"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    defaultConfig { applicationId = "com.vault.app"; minSdk = 28; targetSdk = 35; versionCode = 9; versionName = "9.0"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     testBuildType = "qa"
     buildTypes {
         create("qa") { initWith(getByName("debug")); applicationIdSuffix = ".qa" }
