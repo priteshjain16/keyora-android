@@ -6,14 +6,22 @@ plugins {
 android {
     namespace = "com.vault.app"
     compileSdk = 35
-    defaultConfig { applicationId = "com.vault.app"; minSdk = 28; targetSdk = 35; versionCode = 9; versionName = "9.0"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    defaultConfig { applicationId = "com.vault.app"; minSdk = 28; targetSdk = 35; versionCode = 100 + (System.getenv("GITHUB_RUN_NUMBER")?.toInt() ?: 0); versionName = "1.0." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0"); testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    signingConfigs {
+        create("upload") {
+            System.getenv("KEYSTORE_FILE")?.let { storeFile = file(it) }
+            storePassword = System.getenv("SIGNING_PASSWORD")
+            keyAlias = "keyora"
+            keyPassword = System.getenv("SIGNING_PASSWORD")
+        }
+    }
     testBuildType = "qa"
     buildTypes {
         create("qa") { initWith(getByName("debug")); applicationIdSuffix = ".qa" }
         release {
             isMinifyEnabled = true; isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (System.getenv("KEYSTORE_FILE") != null) "upload" else "debug")
         }
     }
     packaging { resources { excludes += "META-INF/versions/**" } }
