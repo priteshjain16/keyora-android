@@ -17,6 +17,7 @@ android {
     }
     testBuildType = "qa"
     buildTypes {
+        debug { applicationIdSuffix = ".debug" }
         create("qa") { initWith(getByName("debug")); applicationIdSuffix = ".qa" }
         release {
             isMinifyEnabled = true; isShrinkResources = true
@@ -37,4 +38,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 }
