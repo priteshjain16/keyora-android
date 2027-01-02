@@ -68,17 +68,6 @@ private val Cyan = Color(0xFF13D9E8)
 private val InputBg = Color(0xFF1C1C2B)
 private val Line = Color(0xFF29293B)
 private val Muted = Color(0xFF9999B5)
-private val lightScheme = lightColorScheme(primary = Violet, onPrimary = Color.White, primaryContainer = Color(0xFFE9DEFF),
-    secondary = Color(0xFF00707A), secondaryContainer = Color(0xFFECEAF6), onSecondaryContainer = Color(0xFF1A1A2A),
-    tertiaryContainer = Color(0xFFDCD4FF), background = Color(0xFFF8F7FD), surface = Color(0xFFF8F7FD),
-    surfaceContainerLow = Color.White, surfaceContainerHigh = Color.White, surfaceContainerHighest = Color.White,
-    outlineVariant = Color(0xFFD8D6E6), error = Color(0xFFC4213F))
-private val scheme = darkColorScheme(tertiaryContainer = Color(0xFF253B80), primary = Neon, onPrimary = Color.White, primaryContainer = InputBg,
-    secondary = Cyan, secondaryContainer = InputBg, onSecondaryContainer = Color(0xFFD8DCEB),
-    background = Obsidian, surface = Obsidian, onBackground = Color(0xFFF5F5FF), onSurface = Color(0xFFF5F5FF),
-    onSurfaceVariant = Color(0xFFB9B9CD), surfaceContainerLow = Color(0xFF191927), surfaceContainerHigh = Color(0xFF191927),
-    surfaceContainerHighest = Color(0xFF141421), outline = Muted, outlineVariant = Line, error = Color(0xFFFF5370))
-
 private val icons = mapOf("Login" to Icons.Rounded.Password, "Card" to Icons.Rounded.CreditCard,
     "Bank" to Icons.Rounded.AccountBalance, "Identity" to Icons.Rounded.Badge, "Wi-Fi" to Icons.Rounded.Wifi,
     "Secure note" to Icons.Rounded.Description, "API key" to Icons.Rounded.Key, "Access token" to Icons.Rounded.VpnKey,
@@ -135,15 +124,15 @@ class MainActivity : ComponentActivity() {
                     if (resumed && SystemClock.elapsedRealtime() - lastTouch > minutes * 60_000L) lock()
                 }
             }
-            MaterialTheme(if (light) lightScheme else scheme) {
+            KeyoraTheme(palette, !light, brutal) {
                 Surface(Modifier.fillMaxSize()) {
                     Box(Modifier.safeDrawingPadding()) { Crossfade(if (splash) 0 else if (data == null) 1 else 2, animationSpec = tween(450), label = "screen") { screen ->
                         when (screen) { 0 -> Splash(); 1 -> LockScreen(); else -> data?.let { Home(it) } }
                     }
                         viewing?.let { f ->
                             Surface(Modifier.fillMaxSize()) {
-                                val bytes by produceState<ByteArray?>(null, f) {
-                                    value = withContext(Dispatchers.IO) { runCatching { vault.readFile(f.id) }.getOrDefault(ByteArray(0)) }
+                                val bytes by produceState<Blob?>(null, f) {
+                                    value = withContext(Dispatchers.IO) { runCatching { vault.openFile(f.id) }.getOrDefault(Blob.EMPTY) }
                                 }
                                 bytes?.let { b -> Viewer(f.name, f.type, b, { lastTouch = SystemClock.elapsedRealtime() }, { copy(it) }) { viewing = null } }
                                     ?: Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
@@ -181,6 +170,8 @@ class MainActivity : ComponentActivity() {
     private var grid by mutableStateOf(true)
     private var grace by mutableStateOf(30) // seconds in background before locking
     private var leftAt = 0L
+    private var brutal by mutableStateOf(false)
+    private var palette by mutableStateOf(0)
     private var shots by mutableStateOf(false)
     private var exportPass by mutableStateOf(true)
     private var autoInfo by mutableStateOf("") // empty when automatic backup is off
@@ -202,16 +193,21 @@ class MainActivity : ComponentActivity() {
         outgoing = null
         if (uri == null) bytes?.delete()
         if (uri != null && bytes != null) {
-            val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { out -> bytes.inputStream().use { it.copyTo(out) } } }.isSuccess
-            bytes.delete()
-            toast(if (ok) "Backup saved" else "Could not save backup")
+            kotlin.concurrent.thread {
+                val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { out -> bytes.inputStream().use { it.copyTo(out) } } }.isSuccess
+                bytes.delete()
+                runOnUiThread { toast(if (ok) "Backup saved" else "Could not save backup") }
+            }
         }
     }
     private val opener = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         pickerClosed()
-        if (uri != null) incoming = runCatching {
-            File(cacheDir, "in.kyr").also { f -> contentResolver.openInputStream(uri)!!.use { input -> f.outputStream().use { input.copyTo(it) } } }
-        }.getOrNull()
+        if (uri != null) kotlin.concurrent.thread {
+            val copy = runCatching {
+                File(cacheDir, "in.kyr").also { f -> contentResolver.openInputStream(uri)!!.use { input -> f.outputStream().use { input.copyTo(it) } } }
+            }.getOrNull()
+            runOnUiThread { incoming = copy }
+        }
     }
 
     private fun finger(enable: Boolean, msg: (String) -> Unit) {
@@ -365,7 +361,7 @@ class MainActivity : ComponentActivity() {
                 floatingActionButton = {
                     AnimatedVisibility(pager.targetPage == 0, enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut()) {
                         ExtendedFloatingActionButton(text = { Text("Add") }, icon = { Icon(Icons.Default.Add, null) },
-                            containerColor = Violet, contentColor = Color.White, onClick = { dialog = "add" })
+                            containerColor = MaterialTheme.colorScheme.tertiary, contentColor = MaterialTheme.colorScheme.onTertiary, onClick = { dialog = "add" })
                     }
                 }
             ) { pad ->
@@ -378,7 +374,7 @@ class MainActivity : ComponentActivity() {
                         Text(listOf("Keyora", "Generator", "Settings")[page], style = MaterialTheme.typography.headlineLarge)
                         when (page) {
                             0 -> {
-                                Input(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, shape = CircleShape,
+                                Input(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true, shape = if (LocalBrutal.current) MaterialTheme.shapes.medium else CircleShape,
                                     placeholder = { Text("Search") }, leadingIcon = { Icon(Icons.Default.Search, null) })
                                 Browser(d, query, { commit(it) }) { editing = it }
                             }
@@ -386,7 +382,7 @@ class MainActivity : ComponentActivity() {
                             else -> {
                                 Toggle("Allow screenshots", shots) { shots = it; ui.edit().putBoolean("shots", it).apply(); applyShots() }
                                 if (shots) Text("Screenshots and recent-app previews can show your data.", color = MaterialTheme.colorScheme.error)
-                                Toggle("Light mode", light) { light = it; ui.edit().putBoolean("light", it).apply() }
+                                Appearance()
                                 Toggle("Show folders first", folderView) { folderView = it; folder = "All"; ui.edit().putBoolean("folders", it).apply() }
                                 Toggle("Sensor is under the screen", inDisplay) { inDisplay = it; ui.edit().putBoolean("indisplay", it).apply() }
                                 Toggle("Fingerprint unlock", hasFinger) { on ->
@@ -444,10 +440,10 @@ class MainActivity : ComponentActivity() {
         incoming?.let { file ->
             // The file header says whether a password is needed
             val kind = remember(file) { vault.backupKind(file) }
-            if (kind == 1 || kind == 2) BackupDialog(d, false, { file.delete(); incoming = null }) { merge(it) }
+            if (kind == 1 || kind == 2 || kind == 4) BackupDialog(d, false, { file.delete(); incoming = null }) { merge(it) }
             else LaunchedEffect(file) {
-                if (kind != 3) toast("Not a Keyora backup")
-                else runCatching { merge(vault.readBackup(file, "")) }.onFailure { toast("Could not read this backup") }
+                if (kind != 3 && kind != 5) toast("Not a Keyora backup")
+                else runCatching { merge(withContext(Dispatchers.IO) { vault.readBackup(file, "") }) }.onFailure { toast("Could not read this backup") }
                 file.delete()
                 incoming = null
             }
@@ -584,13 +580,13 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun violet() = ButtonDefaults.buttonColors(containerColor = Violet, contentColor = Color.White)
+    private fun violet() = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary, contentColor = MaterialTheme.colorScheme.onTertiary)
 
     @Composable
     private fun Input(value: String, onChange: (String) -> Unit, modifier: Modifier = Modifier,
         label: (@Composable () -> Unit)? = null, placeholder: (@Composable () -> Unit)? = null,
         leadingIcon: (@Composable () -> Unit)? = null, trailingIcon: (@Composable () -> Unit)? = null,
-        singleLine: Boolean = false, shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(16.dp),
+        singleLine: Boolean = false, shape: androidx.compose.ui.graphics.Shape = MaterialTheme.shapes.medium,
         visualTransformation: VisualTransformation = VisualTransformation.None,
         keyboardOptions: KeyboardOptions = KeyboardOptions.Default) =
         OutlinedTextField(value, { lastTouch = SystemClock.elapsedRealtime(); onChange(it) }, modifier, label = label, placeholder = placeholder, leadingIcon = leadingIcon,
@@ -603,14 +599,15 @@ class MainActivity : ComponentActivity() {
     private fun NavPill(position: () -> Float, selected: Int, pick: (Int) -> Unit) {
         val tabs = listOf("Vault" to Icons.Rounded.Lock, "Generator" to Icons.Rounded.Password, "Settings" to Icons.Rounded.Settings)
         val colors = MaterialTheme.colorScheme
-        BoxWithConstraints(Modifier.padding(16.dp).fillMaxWidth().height(68.dp).clip(CircleShape)
-            .background(colors.surfaceContainerLow).border(1.dp, colors.outlineVariant, CircleShape).padding(6.dp)) {
+        BoxWithConstraints(Modifier.padding(16.dp).fillMaxWidth().height(68.dp).brutal(12.dp).clip(if (LocalBrutal.current) RoundedCornerShape(12.dp) else CircleShape)
+            .background(colors.surfaceContainerLow).border(1.dp, colors.outlineVariant, if (LocalBrutal.current) RoundedCornerShape(12.dp) else CircleShape).padding(6.dp)) {
             // position is read only while drawing, so sliding causes no recomposition
             Box(Modifier.width(maxWidth / 3).fillMaxHeight().graphicsLayer { translationX = size.width * position() }
-                .clip(CircleShape).background(Brush.horizontalGradient(listOf(Violet, Neon))))
+                .clip(if (LocalBrutal.current) RoundedCornerShape(8.dp) else CircleShape)
+                .background(Brush.horizontalGradient(listOf(colors.tertiary, if (LocalBrutal.current) colors.tertiary else colors.primary))))
             Row(Modifier.fillMaxSize()) {
                 tabs.forEachIndexed { i, (text, image) ->
-                    val tint by animateColorAsState(if (i == selected) Color.White else colors.onSurfaceVariant, tween(300), label = "tint")
+                    val tint by animateColorAsState(if (i == selected) colors.onTertiary else colors.onSurfaceVariant, tween(300), label = "tint")
                     Column(Modifier.weight(1f).fillMaxHeight().clip(CircleShape).clickable { pick(i) },
                         Arrangement.Center, Alignment.CenterHorizontally) {
                         Icon(image, null, tint = tint)
@@ -633,7 +630,7 @@ class MainActivity : ComponentActivity() {
     private fun Toggle(text: String, on: Boolean, change: (Boolean) -> Unit) =
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(text, Modifier.weight(1f))
-            Switch(on, change, colors = SwitchDefaults.colors(checkedTrackColor = Violet))
+            Switch(on, change, colors = SwitchDefaults.colors(checkedTrackColor = MaterialTheme.colorScheme.tertiary))
         }
 
     @Composable
@@ -654,6 +651,7 @@ class MainActivity : ComponentActivity() {
         val files by rememberUpdatedState(item.files)
         LaunchedEffect(picked) {
             val uri = picked ?: return@LaunchedEffect
+            msg = "Adding file, please wait"
             try {
                 val added = withContext(Dispatchers.IO) { vault.attach(contentResolver, uri) }
                 change(files + added)
@@ -681,7 +679,7 @@ class MainActivity : ComponentActivity() {
                 val isAudio = f.type.startsWith("audio/")
                 fun open() { pauseAudio(); viewing = f }
                 Card(Modifier.fillMaxWidth()) {
-                    if (isImage) Box(Modifier.clickable { open() }) { Thumbnail(f.id) { vault.readFile(f.id) } }
+                    if (isImage) Box(Modifier.clickable { open() }) { Thumbnail(f.id) { vault.openFile(f.id) } }
                     Row(Modifier.clickable { open() }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Avatar(if (isImage) Icons.Rounded.Image else if (isAudio) Icons.Rounded.MusicNote
                             else if (f.type.startsWith("text/")) Icons.Rounded.Description else Icons.Rounded.PictureAsPdf)
@@ -691,12 +689,12 @@ class MainActivity : ComponentActivity() {
                         }
                         val menu = mutableListOf<Pair<String, () -> Unit>>(
                             "Open full view" to { open() }, "Rename" to { rename = f }, "Download" to { save = f })
-                        if (edit && f.type.startsWith("text/")) menu.add("Edit text" to { draft = f })
+                        if (edit && f.type.startsWith("text/") && size < 500_000) menu.add("Edit text" to { draft = f })
                         if (edit) menu.add("Remove" to { change(item.files - f) })
                         Dots(menu)
                     }
                     if (isAudio) Box(Modifier.padding(12.dp)) {
-                        InlineAudio(f.id, { vault.readFile(f.id) }) { lastTouch = SystemClock.elapsedRealtime() }
+                        InlineAudio(f.id, { vault.openFile(f.id) }) { lastTouch = SystemClock.elapsedRealtime() }
                     }
                 }
             }
@@ -717,7 +715,7 @@ class MainActivity : ComponentActivity() {
         if (edit) {
             OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); filePicker.launch(arrayOf("image/*", "application/pdf", "audio/*", "text/*")) }) { Icon(Icons.Rounded.AttachFile, null, Modifier.padding(end = 8.dp)); Text("Attach file") }
             OutlinedButton({ draft = Att("", "", "text/plain") }) { Text("New text file") }
-            Text("Image 5 MB · PDF 10 MB · Audio 4 MB · Text 2 MB", style = MaterialTheme.typography.bodySmall)
+            Text("Images, PDF, audio: 200 MB · Text: 10 MB", style = MaterialTheme.typography.bodySmall)
             if (msg.isNotEmpty()) Text(msg, color = MaterialTheme.colorScheme.error)
         }
         draft?.let { old -> TextDialog(old, { draft = null }) { att -> change(files - old + att); draft = null } }
@@ -867,6 +865,8 @@ class MainActivity : ComponentActivity() {
         grace = grace.coerceIn(30, 300)
         clipSeconds = clipSeconds.coerceIn(30, 120)
         shots = ui.getBoolean("shots", false)
+        brutal = ui.getBoolean("brutal", false)
+        palette = ui.getInt("palette", 0)
         exportPass = ui.getBoolean("exportpw", true)
         applyShots()
         updateAutoInfo()
@@ -887,12 +887,16 @@ class MainActivity : ComponentActivity() {
 
     private fun download(f: Att) {
         if (Build.VERSION.SDK_INT < 29) return toast("Download needs Android 10 or newer")
-        val ok = runCatching {
-            val values = android.content.ContentValues().apply { put("_display_name", f.name); put("mime_type", f.type) }
-            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
-            contentResolver.openOutputStream(uri)!!.use { it.write(vault.readFile(f.id)) }
-        }.isSuccess
-        toast(if (ok) "Saved to Downloads" else "Could not save the file")
+        val blob = runCatching { vault.openFile(f.id) }.getOrNull() ?: return toast("Could not open the file")
+        toast("Saving to Downloads")
+        kotlin.concurrent.thread {
+            val ok = runCatching {
+                val values = android.content.ContentValues().apply { put("_display_name", f.name); put("mime_type", f.type) }
+                val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+                contentResolver.openOutputStream(uri)!!.use { blob.stream().copyTo(it, 65536) }
+            }.isSuccess
+            runOnUiThread { toast(if (ok) "Saved to Downloads" else "Could not save the file") }
+        }
     }
 
     private fun locked(d: Data, path: String) = d.locks.keys.any { under(path, it) && it !in opened }
@@ -1119,11 +1123,19 @@ class MainActivity : ComponentActivity() {
 
     private fun exportPlain(d: Data) {
         val file = File(cacheDir, "out.kyr")
-        val ok = runCatching { vault.exportBackup(d.copy(settings = settingsJson()), null, file) }.isSuccess
-        if (!ok) return toast("Export failed")
-        outgoing = file
-        pickedAt = SystemClock.elapsedRealtime()
-        saver.launch("Keyora-${java.time.LocalDate.now()}-unprotected.kyr")
+        val data = d.copy(settings = settingsJson())
+        toast("Preparing backup")
+        kotlin.concurrent.thread {
+            val ok = runCatching { vault.exportBackup(data, null, file) }.isSuccess
+            runOnUiThread {
+                if (!ok) toast("Export failed")
+                else {
+                    outgoing = file
+                    pickedAt = SystemClock.elapsedRealtime()
+                    saver.launch("Keyora-${java.time.LocalDate.now()}-unprotected.kyr")
+                }
+            }
+        }
     }
 
     @Composable
@@ -1196,6 +1208,29 @@ class MainActivity : ComponentActivity() {
                 if (msg.isNotEmpty()) Text(msg, color = MaterialTheme.colorScheme.error)
             }
         })
+    }
+
+    @Composable
+    private fun Appearance() {
+        Panel("Theme") {
+            Toggle("Light mode", light) { light = it; ui.edit().putBoolean("light", it).apply() }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Modern" to false, "Neobrutalism" to true).forEach { (name, value) ->
+                    FilterChip(brutal == value, { brutal = value; ui.edit().putBoolean("brutal", value).apply() }, { Text(name) })
+                }
+            }
+        }
+        Panel("Colours") {
+            if (brutal) Text("Neobrutalism uses its own colours. Choose Modern to pick a palette.")
+            else palettes.forEachIndexed { i, p ->
+                Row(Modifier.fillMaxWidth().clickable { palette = i; ui.edit().putInt("palette", i).apply() }.padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    listOf(p.strong, p.accent, p.second).forEach { Box(Modifier.padding(end = 4.dp).size(22.dp).background(it, CircleShape)) }
+                    Text(p.name, Modifier.weight(1f).padding(start = 8.dp))
+                    if (i == palette) Icon(Icons.Rounded.Check, "Selected", tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
     }
 
     @Composable

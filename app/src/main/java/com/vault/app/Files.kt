@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.media.MediaDataSource
 import android.media.MediaPlayer
@@ -71,35 +72,24 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
 
-// Reads a picked file, enforces the size limit and stores it encrypted
+// Streams a picked file into encrypted storage, enforcing the size limit
 fun Vault.attach(resolver: ContentResolver, uri: Uri): Att {
     val type = resolver.getType(uri) ?: ""
     val limit = when {
-        type.startsWith("image/") -> 5
-        type == "application/pdf" -> 10
-        type.startsWith("audio/") -> 4
-        type.startsWith("text/") -> 2
+        type.startsWith("image/") || type == "application/pdf" || type.startsWith("audio/") -> 200
+        type.startsWith("text/") -> 10
         else -> error("Only images, PDF, audio and text files are allowed")
-    }
-    val bytes = resolver.openInputStream(uri)!!.use { input ->
-        val out = ByteArrayOutputStream()
-        val buffer = ByteArray(65536)
-        while (true) {
-            val n = input.read(buffer)
-            if (n < 0) break
-            out.write(buffer, 0, n)
-            require(out.size() <= limit * 1024 * 1024) { "File is larger than $limit MB" }
-        }
-        out.toByteArray()
     }
     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
         ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "File"
-    return Att(UUID.randomUUID().toString(), name, type).also { writeFile(it.id, bytes) }
+    val id = UUID.randomUUID().toString()
+    resolver.openInputStream(uri)!!.use { writeFile(id, it, limit * 1048576L) }
+    return Att(id, name, type)
 }
 
 // In-app viewers work from memory: no decrypted copy is written to storage
 @Composable
-fun Viewer(name: String, type: String, bytes: ByteArray, active: () -> Unit, copy: (String) -> Unit, close: () -> Unit) {
+fun Viewer(name: String, type: String, blob: Blob, active: () -> Unit, copy: (String) -> Unit, close: () -> Unit) {
     BackHandler(onBack = close)
     Column(Modifier.fillMaxSize().padding(8.dp), Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -107,22 +97,18 @@ fun Viewer(name: String, type: String, bytes: ByteArray, active: () -> Unit, cop
             Text(name, maxLines = 2)
         }
         when {
-            type.startsWith("image/") -> Picture(bytes)
-            type == "application/pdf" -> Pdf(bytes, copy, active)
-            type.startsWith("text/") -> TextContent(remember { bytes.decodeToString() }, copy, active)
-            else -> Audio(bytes, active)
+            type.startsWith("image/") -> Picture(blob)
+            type == "application/pdf" -> Pdf(blob, copy, active)
+            type.startsWith("text/") -> TextFile(blob, copy, active)
+            else -> Audio(blob, active)
         }
     }
 }
 
 @Composable
-private fun Picture(bytes: ByteArray) {
+private fun Picture(blob: Blob) {
     val result by produceState<Result<ImageBitmap>?>(null) {
-        value = withContext(Dispatchers.Default) { runCatching {
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
-                decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 2048))
-            }.asImageBitmap()
-        } }
+        value = withContext(Dispatchers.Default) { runCatching { decode(blob, 2048) } }
     }
     val image = result?.getOrNull()
     var zoom by remember { mutableStateOf(1f) }
@@ -137,15 +123,18 @@ private fun Picture(bytes: ByteArray) {
         .graphicsLayer(scaleX = zoom, scaleY = zoom, translationX = pan.x, translationY = pan.y))
 }
 
-private fun openPdf(context: Context, bytes: ByteArray): PdfRenderer {
+private fun openPdf(context: Context, blob: Blob): PdfRenderer {
     val thread = HandlerThread("pdf").apply { start() }
     val source = object : ProxyFileDescriptorCallback() {
-        override fun onGetSize() = bytes.size.toLong()
+        override fun onGetSize() = blob.size
         override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
-            val n = minOf(size.toLong(), bytes.size - offset).toInt()
-            if (n <= 0) return 0
-            bytes.copyInto(data, 0, offset.toInt(), offset.toInt() + n)
-            return n
+            var done = 0
+            while (done < size) {
+                val n = blob.read(offset + done, data, done, size - done)
+                if (n <= 0) break
+                done += n
+            }
+            return done
         }
         override fun onRelease() { thread.quitSafely() }
     }
@@ -180,9 +169,9 @@ private fun find(bytes: ByteArray, query: String): List<Hit> {
 }
 
 @Composable
-private fun Pages(bytes: ByteArray, hits: List<Hit>, current: Int, night: Boolean, state: LazyListState) {
+private fun Pages(blob: Blob, hits: List<Hit>, current: Int, night: Boolean, state: LazyListState) {
     val context = LocalContext.current
-    val pdf = remember { runCatching { openPdf(context, bytes) }.getOrNull() }
+    val pdf = remember { runCatching { openPdf(context, blob) }.getOrNull() }
     if (pdf == null) { Text("Cannot open this PDF (it may be password protected)"); return }
     val count = remember { pdf.pageCount }
     val closed = remember { AtomicBoolean(false) }
@@ -265,7 +254,7 @@ private fun Pages(bytes: ByteArray, hits: List<Hit>, current: Int, night: Boolea
 private fun clock(ms: Float) = "%d:%02d".format(ms.toInt() / 60000, ms.toInt() / 1000 % 60)
 
 @Composable
-private fun Audio(bytes: ByteArray, active: () -> Unit, compact: Boolean = false) {
+private fun Audio(blob: Blob, active: () -> Unit, compact: Boolean = false) {
     val player = remember { MediaPlayer() }
     var total by remember { mutableStateOf(0f) }
     var playing by remember { mutableStateOf(false) }
@@ -283,13 +272,9 @@ private fun Audio(bytes: ByteArray, active: () -> Unit, compact: Boolean = false
     DisposableEffect(Unit) {
         runCatching {
             player.setDataSource(object : MediaDataSource() {
-                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-                    if (position >= bytes.size) return -1
-                    val n = minOf(size.toLong(), bytes.size - position).toInt()
-                    bytes.copyInto(buffer, offset, position.toInt(), position.toInt() + n)
-                    return n
-                }
-                override fun getSize() = bytes.size.toLong()
+                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
+                    if (size == 0) 0 else blob.read(position, buffer, offset, size)
+                override fun getSize() = blob.size
                 override fun close() {}
             })
             player.setOnPreparedListener { total = maxOf(1, it.duration).toFloat() }
@@ -327,7 +312,7 @@ private fun Audio(bytes: ByteArray, active: () -> Unit, compact: Boolean = false
 }
 
 @Composable
-private fun Pdf(bytes: ByteArray, copy: (String) -> Unit, active: () -> Unit) {
+private fun Pdf(blob: Blob, copy: (String) -> Unit, active: () -> Unit) {
     val context = LocalContext.current
     remember { PDFBoxResourceLoader.init(context.applicationContext); true }
     var asText by remember { mutableStateOf(false) }
@@ -341,12 +326,14 @@ private fun Pdf(bytes: ByteArray, copy: (String) -> Unit, active: () -> Unit) {
         current = 0
         if (query.isNotBlank()) {
             delay(400)
-            value = withContext(Dispatchers.IO) { runCatching { find(bytes, query) }.getOrDefault(emptyList()) }
+            value = withContext(Dispatchers.IO) { runCatching { find(blob.bytes(), query) }.getOrDefault(emptyList()) }
         }
     }
     Row(Modifier.fillMaxWidth(), Arrangement.End) {
-        IconButton({ searching = !searching; query = ""; asText = false }) { Icon(Icons.Rounded.Search, "Search") }
-        IconButton({ asText = !asText; searching = false; query = "" }) { Icon(Icons.Rounded.TextFields, "Select and copy text") }
+        if (blob.size <= 40 shl 20) {
+            IconButton({ searching = !searching; query = ""; asText = false }) { Icon(Icons.Rounded.Search, "Search") }
+            IconButton({ asText = !asText; searching = false; query = "" }) { Icon(Icons.Rounded.TextFields, "Select and copy text") }
+        }
         IconButton({ night = !night }) { Icon(Icons.Rounded.DarkMode, "Night reading") }
     }
     if (searching) Row(verticalAlignment = Alignment.CenterVertically) {
@@ -355,10 +342,10 @@ private fun Pdf(bytes: ByteArray, copy: (String) -> Unit, active: () -> Unit) {
         IconButton({ if (hits.isNotEmpty()) current = (current - 1).mod(hits.size) }) { Icon(Icons.Rounded.KeyboardArrowUp, "Previous") }
         IconButton({ if (hits.isNotEmpty()) current = (current + 1).mod(hits.size) }) { Icon(Icons.Rounded.KeyboardArrowDown, "Next") }
     }
-    if (!asText) Pages(bytes, hits, current, night, state) else {
+    if (!asText) Pages(blob, hits, current, night, state) else {
         val text by produceState<String?>(null) {
             value = withContext(Dispatchers.IO) {
-                runCatching { PDDocument.load(bytes).use { PDFTextStripper().getText(it) } }.getOrDefault("")
+                runCatching { PDDocument.load(blob.bytes()).use { PDFTextStripper().getText(it) } }.getOrDefault("")
             }
         }
         val found = text
@@ -409,23 +396,37 @@ private var nowPlaying: MediaPlayer? = null
 fun pauseAudio() { runCatching { nowPlaying?.let { if (it.isPlaying) it.pause() } } }
 
 @Composable
-fun InlineAudio(id: String, load: () -> ByteArray, active: () -> Unit) {
-    val bytes by produceState<ByteArray?>(null, id) {
-        value = withContext(Dispatchers.IO) { runCatching { load() }.getOrDefault(ByteArray(0)) }
+fun InlineAudio(id: String, load: () -> Blob, active: () -> Unit) {
+    val bytes by produceState<Blob?>(null, id) {
+        value = withContext(Dispatchers.IO) { runCatching { load() }.getOrDefault(Blob.EMPTY) }
     }
     bytes?.let { Audio(it, active, compact = true) }
 }
 
+private fun decode(blob: Blob, max: Int): ImageBitmap {
+    if (blob.size <= 40 shl 20) return ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(blob.bytes()))) { d, info, _ ->
+        d.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / max))
+    }.asImageBitmap()
+    // Very large images are decoded from a stream
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeStream(blob.stream(), null, bounds)
+    val options = BitmapFactory.Options().apply { inSampleSize = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / max) }
+    return BitmapFactory.decodeStream(blob.stream(), null, options)!!.asImageBitmap()
+}
+
 @Composable
-fun Thumbnail(id: String, load: () -> ByteArray) {
+private fun TextFile(blob: Blob, copy: (String) -> Unit, active: () -> Unit) {
+    val text by produceState<String?>(null) {
+        value = withContext(Dispatchers.IO) { runCatching { blob.bytes().decodeToString() }.getOrDefault("") }
+    }
+    val ready = text
+    if (ready == null) CircularProgressIndicator() else TextContent(ready, copy, active)
+}
+
+@Composable
+fun Thumbnail(id: String, load: () -> Blob) {
     val image by produceState<ImageBitmap?>(null, id) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(load()))) { decoder, info, _ ->
-                    decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 800))
-                }.asImageBitmap()
-            }.getOrNull()
-        }
+        value = withContext(Dispatchers.IO) { runCatching { decode(load(), 800) }.getOrNull() }
     }
     val ready = image
     if (ready != null) Image(ready, "Preview", Modifier.fillMaxWidth().height(180.dp), contentScale = ContentScale.Crop)

@@ -28,6 +28,40 @@ data class Data(val folders: List<String>, val items: List<Item>, val bin: List<
     val pins: Set<String> = emptySet(), val locks: Map<String, String> = emptyMap(),
     val gone: Map<String, Long> = emptyMap(), val settings: String = "")
 
+const val CHUNK = 1 shl 20
+
+// Random access to an encrypted file, decrypting one 1 MB chunk at a time
+class Blob(val size: Long, private val chunk: (Int) -> ByteArray) {
+    private var index = -1
+    private var data = ByteArray(0)
+    @Synchronized fun read(position: Long, into: ByteArray, offset: Int, length: Int): Int {
+        if (position >= size) return -1
+        val i = (position / CHUNK).toInt()
+        if (i != index) { data = chunk(i); index = i }
+        val start = (position % CHUNK).toInt()
+        val n = minOf(length, data.size - start)
+        data.copyInto(into, offset, start, start + n)
+        return n
+    }
+    fun stream(): InputStream = object : InputStream() {
+        private var at = 0L
+        override fun read(): Int { val one = ByteArray(1); return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 255 }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val n = this@Blob.read(at, b, off, len)
+            if (n > 0) at += n
+            return n
+        }
+    }
+    fun bytes(): ByteArray {
+        val all = ByteArray(size.toInt())
+        var done = 0
+        while (done < all.size) done += read(done.toLong(), all, done, all.size - done)
+        return all
+    }
+    companion object { val EMPTY = Blob(0) { ByteArray(0) } }
+}
+
 class Vault(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("v", 0)
     private val file = AtomicFile(File(ctx.filesDir, "vault.bin"))
@@ -43,8 +77,14 @@ class Vault(ctx: Context) {
     private fun cipher(mode: Int, k: SecretKey, iv: ByteArray? = null) = Cipher.getInstance("AES/GCM/NoPadding").apply {
         if (iv == null) init(mode, k) else init(mode, k, GCMParameterSpec(128, iv))
     }
-    private fun seal(k: SecretKey, b: ByteArray) = cipher(Cipher.ENCRYPT_MODE, k).let { it.iv + it.doFinal(b) }
-    private fun open(k: SecretKey, b: ByteArray) = cipher(Cipher.DECRYPT_MODE, k, b.copyOf(12)).doFinal(b, 12, b.size - 12)
+    private fun seal(k: SecretKey, b: ByteArray, aad: ByteArray? = null) = cipher(Cipher.ENCRYPT_MODE, k).let {
+        if (aad != null) it.updateAAD(aad)
+        it.iv + it.doFinal(b)
+    }
+    private fun open(k: SecretKey, b: ByteArray, aad: ByteArray? = null) = cipher(Cipher.DECRYPT_MODE, k, b.copyOf(12)).let {
+        if (aad != null) it.updateAAD(aad)
+        it.doFinal(b, 12, b.size - 12)
+    }
 
     // Keys held in Android Keystore (cannot be exported)
     private fun hwKey(alias: String, bio: Boolean): SecretKey {
@@ -140,11 +180,16 @@ class Vault(ctx: Context) {
         val d = all.copy(bin = emptyList(), gone = emptyMap())
         DataOutputStream(target.outputStream().buffered()).use { out ->
             out.write(magic)
-            out.write(if (k == null) 3 else 2)
+            out.write(if (k == null) 5 else 4)
             if (k != null) out.write(salt)
-            fun record(b: ByteArray) { val s = if (k == null) b else seal(k, b); out.writeInt(s.size); out.write(s) }
+            var n = 0
+            fun record(b: ByteArray) { val s = if (k == null) b else seal(k, b, "${n++}".toByteArray()); out.writeInt(s.size); out.write(s) }
             record(toJson(d).toByteArray())
-            d.items.flatMap { it.files }.forEach { record(it.id.toByteArray() + open(dek, path(it.id).readBytes())) }
+            d.items.flatMap { it.files }.forEach { f ->
+                record(f.id.toByteArray())
+                val input = openFile(f.id, dek).stream()
+                do { val part = readChunk(input); record(part) } while (part.isNotEmpty())
+            }
         }
     }
     fun exportBackup(all: Data, password: String?, target: File) {
@@ -162,16 +207,28 @@ class Vault(ctx: Context) {
         val head = ByteArray(7).also { input.readFully(it) }
         require(head.copyOf(6).contentEquals(magic))
         val version = head[6].toInt()
-        val k = if (version == 3) null else pinKey(password, ByteArray(16).also { input.readFully(it) }, 600_000)
+        require(version in 1..5)
+        val k = if (version == 3 || version == 5) null else pinKey(password, ByteArray(16).also { input.readFully(it) }, 600_000)
         if (version == 1) return@use fromJson(String(open(k!!, input.readBytes())))
+        var count = 0
         fun record(): ByteArray {
             val n = input.readInt()
-            require(n in 1..50_000_000)
+            require(n in 0..50_000_000)
             val b = ByteArray(n).also { input.readFully(it) }
-            return if (k == null) b else open(k, b)
+            return if (k == null) b else open(k, b, if (version >= 4) "${count++}".toByteArray() else null)
         }
         val d = fromJson(String(record()))
-        repeat(d.items.sumOf { it.files.size }) { val r = record(); writeFile(String(r, 0, 36), r.copyOfRange(36, r.size)) }
+        repeat(d.items.sumOf { it.files.size }) {
+            if (version < 4) { val r = record(); writeFile(String(r, 0, 36), r.copyOfRange(36, r.size)) }
+            else {
+                val id = String(record())
+                val parts = generateSequence { record().takeIf { it.isNotEmpty() } }.map { it.inputStream() }.iterator()
+                writeFile(id, SequenceInputStream(object : java.util.Enumeration<InputStream> {
+                    override fun hasMoreElements() = parts.hasNext()
+                    override fun nextElement(): InputStream = parts.next()
+                }))
+            }
+        }
         d
     }
 
@@ -223,14 +280,16 @@ class Vault(ctx: Context) {
         context.contentResolver.openOutputStream(uri)!!.use { out ->
             if (!autoPlain) snapshot.inputStream().use { it.copyTo(out) }
             else DataInputStream(snapshot.inputStream().buffered()).use { input ->
-                input.readFully(ByteArray(23))
+                val head = ByteArray(23).also { input.readFully(it) }
+                val old = head[6].toInt() == 2
+                var n = 0
                 val k = autoKey()
                 val plain = DataOutputStream(out)
                 plain.write(magic)
-                plain.write(3)
+                plain.write(if (old) 3 else 5)
                 while (input.available() > 0) {
                     val sealed = ByteArray(input.readInt()).also { input.readFully(it) }
-                    val b = open(k, sealed)
+                    val b = open(k, sealed, if (old) null else "${n++}".toByteArray())
                     plain.writeInt(b.size)
                     plain.write(b)
                 }
@@ -241,9 +300,63 @@ class Vault(ctx: Context) {
     }
 
     private fun path(id: String) = File(dir, UUID.fromString(id).toString())
-    fun writeFile(id: String, b: ByteArray) = path(id).writeBytes(seal(key!!, b))
-    fun fileSize(id: String) = maxOf(0L, path(id).length() - 28)
-    fun readFile(id: String) = open(key!!, path(id).readBytes())
+    // Large files: "KYC1", then sealed chunks bound to their position. Older files are one sealed block.
+    private val marker = "KYC1".toByteArray()
+    private fun aad(id: String, i: Int, last: Boolean) = "$id:$i:$last".toByteArray()
+    private fun chunked(f: File) = f.length() > 4 &&
+        RandomAccessFile(f, "r").use { r -> ByteArray(4).also { r.readFully(it) }.contentEquals(marker) }
+    private fun chunks(f: File) = ((f.length() - 4 + CHUNK + 27) / (CHUNK + 28)).toInt()
+    private fun readChunk(input: InputStream): ByteArray {
+        val b = ByteArray(CHUNK)
+        var n = 0
+        while (n < CHUNK) { val r = input.read(b, n, CHUNK - n); if (r < 0) break; n += r }
+        return if (n == CHUNK) b else b.copyOf(n)
+    }
+
+    fun writeFile(id: String, input: InputStream, limit: Long = Long.MAX_VALUE) {
+        val dek = key!!
+        val target = path(id)
+        try {
+            target.outputStream().buffered().use { out ->
+                out.write(marker)
+                var current = readChunk(input)
+                var total = 0L
+                var i = 0
+                do {
+                    total += current.size
+                    require(total <= limit) { "File is larger than ${limit shr 20} MB" }
+                    val next = if (current.size == CHUNK) readChunk(input) else ByteArray(0)
+                    val last = next.isEmpty()
+                    out.write(seal(dek, current, aad(id, i++, last)))
+                    current = next
+                } while (!last)
+            }
+        } catch (e: Throwable) { target.delete(); throw e }
+    }
+    fun writeFile(id: String, b: ByteArray): Unit = writeFile(id, b.inputStream())
+
+    fun openFile(id: String, dek: SecretKey = key!!): Blob {
+        val f = path(id)
+        if (!chunked(f)) {
+            val all = open(dek, f.readBytes())
+            return Blob(all.size.toLong()) { i -> all.copyOfRange(i * CHUNK, minOf(all.size, (i + 1) * CHUNK)) }
+        }
+        val count = chunks(f)
+        return Blob(f.length() - 4 - count * 28L) { i ->
+            RandomAccessFile(f, "r").use { r ->
+                val start = 4L + i * (CHUNK + 28L)
+                val sealed = ByteArray(minOf(CHUNK + 28L, f.length() - start).toInt())
+                r.seek(start)
+                r.readFully(sealed)
+                open(dek, sealed, aad(id, i, i == count - 1))
+            }
+        }
+    }
+    fun readFile(id: String) = openFile(id).bytes()
+    fun fileSize(id: String): Long {
+        val f = path(id)
+        return if (!f.exists()) 0L else if (chunked(f)) f.length() - 4 - chunks(f) * 28L else f.length() - 28
+    }
 
     private fun toJson(d: Data): String {
         val items = (d.items + d.bin).map { i ->
