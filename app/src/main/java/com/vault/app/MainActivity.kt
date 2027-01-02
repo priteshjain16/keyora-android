@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
         window.setFlags(FLAG_SECURE, FLAG_SECURE)
         vault = Vault(this)
         loadSettings()
+        File(cacheDir, "out.kyr").delete()
         setContent { SecureClipboard {
             LaunchedEffect(splash, resumed) { if (splash && resumed) { delay(1600); splash = false } }
             LaunchedEffect(light) {
@@ -154,7 +155,8 @@ class MainActivity : ComponentActivity() {
         } }
     }
     override fun onResume() { super.onResume(); resumed = true }
-    override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) leftAt = SystemClock.elapsedRealtime() }
+    override fun onStop() { super.onStop(); resumed = false; if (pickedAt == 0L) leftAt = SystemClock.elapsedRealtime()
+        if (data != null) vault.refreshSnapshot(settingsJson()) }
     override fun onStart() {
         super.onStart()
         if (leftAt != 0L && SystemClock.elapsedRealtime() - leftAt >= grace * 1000L) { lock(); splash = true }
@@ -179,6 +181,9 @@ class MainActivity : ComponentActivity() {
     private var grid by mutableStateOf(true)
     private var grace by mutableStateOf(30) // seconds in background before locking
     private var leftAt = 0L
+    private var shots by mutableStateOf(false)
+    private var exportPass by mutableStateOf(true)
+    private var autoInfo by mutableStateOf("") // empty when automatic backup is off
     private var lastTouch = 0L
     private val ui by lazy { getSharedPreferences("ui", 0) }
     override fun onUserInteraction() { super.onUserInteraction(); lastTouch = SystemClock.elapsedRealtime() }
@@ -187,7 +192,7 @@ class MainActivity : ComponentActivity() {
         if (data != null) picked = uri
     }
 
-    private fun lock() { cancel?.cancel(); viewing = null; picked = null; opened = emptySet(); sel = emptySet(); cwd = ""; vault.lock(); data = null }
+    private fun lock() { cancel?.cancel(); viewing = null; picked = null; opened = emptySet(); sel = emptySet(); cwd = ""; if (data != null) vault.refreshSnapshot(settingsJson()); vault.lock(); data = null }
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     private fun pickerClosed() { if (SystemClock.elapsedRealtime() - pickedAt > minutes * 60_000L) lock(); pickedAt = 0; lastTouch = SystemClock.elapsedRealtime() }
 
@@ -195,6 +200,7 @@ class MainActivity : ComponentActivity() {
         pickerClosed()
         val bytes = outgoing
         outgoing = null
+        if (uri == null) bytes?.delete()
         if (uri != null && bytes != null) {
             val ok = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { out -> bytes.inputStream().use { it.copyTo(out) } } }.isSuccess
             bytes.delete()
@@ -378,6 +384,8 @@ class MainActivity : ComponentActivity() {
                             }
                             1 -> Generator("Copy") { copy(it) }
                             else -> {
+                                Toggle("Allow screenshots", shots) { shots = it; ui.edit().putBoolean("shots", it).apply(); applyShots() }
+                                if (shots) Text("Screenshots and recent-app previews can show your data.", color = MaterialTheme.colorScheme.error)
                                 Toggle("Light mode", light) { light = it; ui.edit().putBoolean("light", it).apply() }
                                 Toggle("Show folders first", folderView) { folderView = it; folder = "All"; ui.edit().putBoolean("folders", it).apply() }
                                 Toggle("Sensor is under the screen", inDisplay) { inDisplay = it; ui.edit().putBoolean("indisplay", it).apply() }
@@ -409,13 +417,7 @@ class MainActivity : ComponentActivity() {
                                     Text("Key protection: $level")
                                     Text("Internet permission: none")
                                 }
-                                Panel("Backup") {
-                                    Text("Encrypted .kyr file, attachments included")
-                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        Button({ dialog = "export" }, colors = violet()) { Text("Export") }
-                                        OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); opener.launch(arrayOf("*/*")) }) { Text("Import") }
-                                    }
-                                }
+                                BackupPanel { dialog = it }
                                 Button({ lock() }, Modifier.fillMaxWidth(), colors = violet()) { Text("Lock now") }
                             }
                         }
@@ -425,13 +427,30 @@ class MainActivity : ComponentActivity() {
         }
         if (dialog == "pin") PinDialog { dialog = "" }
         if (dialog == "bin") Bin(d, { commit(it) }) { dialog = "" }
-        if (dialog == "export") BackupDialog(d, true, { dialog = "" }) {}
-        if (incoming != null) BackupDialog(d, false, { incoming?.delete(); incoming = null }) { other ->
+        fun merge(other: Data) {
             val added = other.items.filter { o -> d.items.none { it.id == o.id } }
             commit(d.copy(folders = (d.folders + other.folders).distinct(), items = d.items + added,
-                bin = d.bin.filter { b -> added.none { it.id == b.id } }, pins = d.pins + other.pins, locks = other.locks + d.locks))
+                bin = d.bin.filter { b -> added.none { it.id == b.id } }, pins = d.pins + other.pins,
+                locks = other.locks.filterKeys { it !in d.folders } + d.locks))
             applySettings(other.settings)
             toast("Imported ${added.size} new items")
+        }
+        if (dialog == "export") {
+            if (exportPass) BackupDialog(d, true, { dialog = "" }) {}
+            else Confirm("This file will NOT be encrypted. Anyone who gets it can read every password.", "Export anyway",
+                { dialog = ""; exportPlain(d) }) { dialog = "" }
+        }
+        if (dialog == "auto") AutoDialog { dialog = "" }
+        incoming?.let { file ->
+            // The file header says whether a password is needed
+            val kind = remember(file) { vault.backupKind(file) }
+            if (kind == 1 || kind == 2) BackupDialog(d, false, { file.delete(); incoming = null }) { merge(it) }
+            else LaunchedEffect(file) {
+                if (kind != 3) toast("Not a Keyora backup")
+                else runCatching { merge(vault.readBackup(file, "")) }.onFailure { toast("Could not read this backup") }
+                file.delete()
+                incoming = null
+            }
         }
         if (dialog == "add") ModalBottomSheet({ dialog = "" }) {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -844,6 +863,13 @@ class MainActivity : ComponentActivity() {
         clipSeconds = ui.getInt("clip", 30)
         grid = ui.getBoolean("grid", true)
         grace = ui.getInt("grace", 30)
+        minutes = minutes.coerceIn(1, 10)
+        grace = grace.coerceIn(30, 300)
+        clipSeconds = clipSeconds.coerceIn(30, 120)
+        shots = ui.getBoolean("shots", false)
+        exportPass = ui.getBoolean("exportpw", true)
+        applyShots()
+        updateAutoInfo()
         inDisplay = ui.getBoolean("indisplay", !packageManager.hasSystemFeature("android.hardware.biometrics.face"))
     }
 
@@ -1075,6 +1101,103 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyShots() { if (shots) window.clearFlags(FLAG_SECURE) else window.addFlags(FLAG_SECURE) }
+
+    // Security choices for this phone are not carried over in backups
+    private fun settingsJson(): String =
+        JSONObject(ui.all.filterKeys { it != "indisplay" && it != "shots" && !it.startsWith("auto") }).toString()
+
+    private fun updateAutoInfo() {
+        if (!ui.getBoolean("auto", false)) { autoInfo = ""; return }
+        val t = ui.getInt("autoTime", 21 * 60)
+        val last = ui.getLong("autoLast", 0)
+        var info = "Every ${ui.getInt("autoDays", 7)} day(s) at " + "%02d:%02d".format(t / 60, t % 60) + ", saved to Downloads/Keyora"
+        info += if (vault.autoPlain) "\nNot encrypted" else "\nPassword protected"
+        if (last > 0) info += "\nLast saved: " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(last))
+        autoInfo = info
+    }
+
+    private fun exportPlain(d: Data) {
+        val file = File(cacheDir, "out.kyr")
+        val ok = runCatching { vault.exportBackup(d.copy(settings = settingsJson()), null, file) }.isSuccess
+        if (!ok) return toast("Export failed")
+        outgoing = file
+        pickedAt = SystemClock.elapsedRealtime()
+        saver.launch("Keyora-${java.time.LocalDate.now()}-unprotected.kyr")
+    }
+
+    @Composable
+    private fun BackupPanel(open: (String) -> Unit) = Panel("Backup") {
+        Toggle("Password on export", exportPass) { exportPass = it; ui.edit().putBoolean("exportpw", it).apply() }
+        if (!exportPass) Text("Exported files will not be encrypted.", color = MaterialTheme.colorScheme.error)
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button({ open("export") }, colors = violet()) { Text("Export") }
+            OutlinedButton({ pickedAt = SystemClock.elapsedRealtime(); opener.launch(arrayOf("*/*")) }) { Text("Import") }
+        }
+        Toggle("Automatic backup", autoInfo.isNotEmpty()) { on ->
+            if (!on) {
+                ui.edit().putBoolean("auto", false).apply()
+                cancelBackup(applicationContext)
+                vault.disableAuto()
+                updateAutoInfo()
+            } else if (Build.VERSION.SDK_INT < 29) toast("Needs Android 10 or newer")
+            else open("auto")
+        }
+        if (autoInfo.isNotEmpty()) {
+            Text(autoInfo, style = MaterialTheme.typography.bodySmall)
+            TextButton({ open("auto") }) { Text("Change schedule") }
+        }
+    }
+
+    @Composable
+    private fun AutoDialog(close: () -> Unit) {
+        var days by remember { mutableStateOf(ui.getInt("autoDays", 7)) }
+        var time by remember { mutableStateOf(ui.getInt("autoTime", 21 * 60)) }
+        var protect by remember { mutableStateOf(true) }
+        var pass by remember { mutableStateOf("") }
+        var again by remember { mutableStateOf("") }
+        var msg by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+        val secret = KeyboardOptions(keyboardType = KeyboardType.Password)
+        AlertDialog(close, {
+            TextButton({
+                if (protect && (pass.length < 8 || pass != again)) msg = "Use 8+ characters and type it twice"
+                else {
+                    busy = true
+                    scope.launch {
+                        withContext(Dispatchers.Default) { vault.enableAuto(if (protect) pass else null) }
+                        ui.edit().putBoolean("auto", true).putInt("autoDays", days).putInt("autoTime", time).apply()
+                        vault.refreshSnapshot(settingsJson())
+                        scheduleBackup(applicationContext, days, time, true)
+                        updateAutoInfo()
+                        close()
+                    }
+                }
+            }, enabled = !busy) { Text(if (busy) "Please wait" else "Save") }
+        }, dismissButton = { TextButton(close) { Text("Cancel") } }, title = { Text("Automatic backup") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+                Text("Every $days day(s)")
+                Slider(days.toFloat(), { days = it.roundToInt() }, valueRange = 1f..90f)
+                Row {
+                    TextButton({ days = maxOf(1, days - 1) }) { Text("- 1 day") }
+                    TextButton({ days = minOf(90, days + 1) }) { Text("+ 1 day") }
+                }
+                OutlinedButton({
+                    android.app.TimePickerDialog(this@MainActivity, { _, h, m -> time = h * 60 + m }, time / 60, time % 60, true).show()
+                }) { Text("Time: " + "%02d:%02d".format(time / 60, time % 60)) }
+                Toggle("Password protect", protect) { protect = it }
+                if (protect) {
+                    Input(pass, { pass = it }, singleLine = true, label = { Text("Backup password") },
+                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = secret)
+                    Input(again, { again = it }, singleLine = true, label = { Text("Repeat") },
+                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = secret)
+                } else Text("These files can be read by anyone who gets them.", color = MaterialTheme.colorScheme.error)
+                if (msg.isNotEmpty()) Text(msg, color = MaterialTheme.colorScheme.error)
+            }
+        })
+    }
+
     @Composable
     private fun BackupDialog(d: Data, export: Boolean, close: () -> Unit, merge: (Data) -> Unit) {
         var pass by remember { mutableStateOf("") }
@@ -1091,7 +1214,7 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         try {
                             if (export) {
-                                outgoing = withContext(Dispatchers.IO) { File(cacheDir, "out.kyr").also { vault.exportBackup(d.copy(settings = JSONObject(ui.all - "indisplay").toString()), pass, it) } }
+                                outgoing = withContext(Dispatchers.IO) { File(cacheDir, "out.kyr").also { vault.exportBackup(d.copy(settings = settingsJson()), pass, it) } }
                                 pickedAt = SystemClock.elapsedRealtime()
                                 saver.launch("Keyora-${java.time.LocalDate.now()}.kyr")
                             } else {

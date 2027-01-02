@@ -1,6 +1,13 @@
 package com.vault.app
 
+import android.content.ContentValues
 import android.content.Context
+import android.os.Build
+import android.provider.MediaStore
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.concurrent.thread
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
@@ -28,6 +35,7 @@ class Vault(ctx: Context) {
     private var key: SecretKey? = null
     private val fast = 60_000
     private val dir = File(ctx.filesDir, "att").apply { mkdirs() }
+    private val snapshot = File(ctx.filesDir, "snapshot.kyr")
 
     val isSetUp get() = prefs.contains("pin")
     val hasFinger get() = prefs.contains("bio")
@@ -127,31 +135,109 @@ class Vault(ctx: Context) {
 
     // .kyr v2: "KEYORA", version, salt, then separately encrypted records (data, then each attachment)
     private val magic = "KEYORA".toByteArray()
-    fun exportBackup(all: Data, password: String, target: File) {
+    // Version byte: 2 = password protected, 3 = not encrypted, 1 = old protected format
+    private fun writeBackup(all: Data, target: File, k: SecretKey?, salt: ByteArray, dek: SecretKey) {
         val d = all.copy(bin = emptyList(), gone = emptyMap())
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val k = pinKey(password, salt, 600_000)
         DataOutputStream(target.outputStream().buffered()).use { out ->
-            out.write(magic); out.write(2); out.write(salt)
-            fun record(b: ByteArray) { val s = seal(k, b); out.writeInt(s.size); out.write(s) }
+            out.write(magic)
+            out.write(if (k == null) 3 else 2)
+            if (k != null) out.write(salt)
+            fun record(b: ByteArray) { val s = if (k == null) b else seal(k, b); out.writeInt(s.size); out.write(s) }
             record(toJson(d).toByteArray())
-            d.items.flatMap { it.files }.forEach { record(it.id.toByteArray() + readFile(it.id)) }
+            d.items.flatMap { it.files }.forEach { record(it.id.toByteArray() + open(dek, path(it.id).readBytes())) }
         }
     }
+    fun exportBackup(all: Data, password: String?, target: File) {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        writeBackup(all, target, password?.let { pinKey(it, salt, 600_000) }, salt, key!!)
+    }
+    fun backupKind(source: File): Int = runCatching {
+        DataInputStream(source.inputStream()).use {
+            val head = ByteArray(7)
+            it.readFully(head)
+            if (head.copyOf(6).contentEquals(magic)) head[6].toInt() else 0
+        }
+    }.getOrDefault(0)
     fun readBackup(source: File, password: String): Data = DataInputStream(source.inputStream().buffered()).use { input ->
         val head = ByteArray(7).also { input.readFully(it) }
         require(head.copyOf(6).contentEquals(magic))
-        val salt = ByteArray(16).also { input.readFully(it) }
-        val k = pinKey(password, salt, 600_000)
-        if (head[6].toInt() == 1) return@use fromJson(String(open(k, input.readBytes())))
+        val version = head[6].toInt()
+        val k = if (version == 3) null else pinKey(password, ByteArray(16).also { input.readFully(it) }, 600_000)
+        if (version == 1) return@use fromJson(String(open(k!!, input.readBytes())))
         fun record(): ByteArray {
             val n = input.readInt()
-            require(n in 28..50_000_000)
-            return open(k, ByteArray(n).also { input.readFully(it) })
+            require(n in 1..50_000_000)
+            val b = ByteArray(n).also { input.readFully(it) }
+            return if (k == null) b else open(k, b)
         }
         val d = fromJson(String(record()))
         repeat(d.items.sumOf { it.files.size }) { val r = record(); writeFile(String(r, 0, 36), r.copyOfRange(36, r.size)) }
         d
+    }
+
+    // Automatic backup: an encrypted snapshot is refreshed while unlocked, and the
+    // scheduled task only copies it out, so it never needs the PIN or the vault key.
+    val autoPlain get() = prefs.getBoolean("autoplain", false)
+    private fun autoKey() = SecretKeySpec(open(hwKey("pin", false), get("autokey")), "AES")
+
+    fun enableAuto(password: String?) {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val k = if (password == null) KeyGenerator.getInstance("AES").run { init(256); generateKey() }
+            else pinKey(password, salt, 600_000)
+        synchronized(snapshot) {
+            snapshot.delete()
+            put("autosalt", salt)
+            put("autokey", seal(hwKey("pin", false), k.encoded))
+            prefs.edit().putBoolean("autoplain", password == null).putBoolean("dirty", true).commit()
+        }
+    }
+    fun disableAuto() {
+        prefs.edit().remove("autokey").remove("autosalt").remove("autoplain").apply()
+        snapshot.delete()
+    }
+    fun refreshSnapshot(settings: String) {
+        val dek = key ?: return
+        if (!prefs.contains("autokey")) return
+        thread {
+            synchronized(snapshot) {
+                if (prefs.getBoolean("dirty", true) || !snapshot.exists()) runCatching {
+                    prefs.edit().putBoolean("dirty", false).apply()
+                    val d = fromJson(String(open(dek, file.readFully())))
+                    val temp = File(snapshot.path + ".tmp")
+                    writeBackup(d.copy(settings = settings), temp, autoKey(), get("autosalt"), dek)
+                    check(temp.renameTo(snapshot))
+                }.onFailure { prefs.edit().putBoolean("dirty", true).apply() }
+            }
+        }
+    }
+    fun publishSnapshot(context: Context): Boolean = synchronized(snapshot) {
+        if (!snapshot.exists() || Build.VERSION.SDK_INT < 29) return@synchronized false
+        val stamp = SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(Date())
+        val values = ContentValues().apply {
+            put("_display_name", "Keyora-auto-$stamp.kyr")
+            put("mime_type", "application/octet-stream")
+            put("relative_path", "Download/Keyora")
+        }
+        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return@synchronized false
+        context.contentResolver.openOutputStream(uri)!!.use { out ->
+            if (!autoPlain) snapshot.inputStream().use { it.copyTo(out) }
+            else DataInputStream(snapshot.inputStream().buffered()).use { input ->
+                input.readFully(ByteArray(23))
+                val k = autoKey()
+                val plain = DataOutputStream(out)
+                plain.write(magic)
+                plain.write(3)
+                while (input.available() > 0) {
+                    val sealed = ByteArray(input.readInt()).also { input.readFully(it) }
+                    val b = open(k, sealed)
+                    plain.writeInt(b.size)
+                    plain.write(b)
+                }
+                plain.flush()
+            }
+        }
+        true
     }
 
     private fun path(id: String) = File(dir, UUID.fromString(id).toString())
@@ -174,6 +260,7 @@ class Vault(ctx: Context) {
         try { out.write(bytes); file.finishWrite(out) } catch (e: Exception) { file.failWrite(out); throw e }
         val keep = (d.items + d.bin).flatMap { i -> i.files.map { it.id } }.toSet()
         dir.listFiles()?.filter { it.name !in keep }?.forEach { it.delete() }
+        prefs.edit().putBoolean("dirty", true).apply()
     }
 
     fun load(): Data {
